@@ -1,0 +1,7 @@
+.PHONY: clean2
+
+clean2:
+	-$(RM) $(OBJS) rtthread.elf
+	-$(RM) $(ASM_DEPS) $(S_DEPS) $(S_UPPER_DEPS) $(C_DEPS) $(SECONDARY_FLASH) $(SECONDARY_SIZE)
+
+*.elf:

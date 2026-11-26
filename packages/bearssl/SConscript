@@ -1,0 +1,8 @@
+from building import *
+from pathlib import Path
+
+root = Path(GetCurrentDir())
+sources = sorted(str(p) for p in (root / "src").rglob("*.c"))
+group = DefineGroup("BearSSL", sources, depend=[""],
+                    CPPPATH=[str(root / "inc"), str(root / "src")])
+Return("group")

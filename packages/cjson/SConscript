@@ -1,0 +1,5 @@
+from building import *
+
+group = DefineGroup("cJSON", ["cJSON.c"], depend=[""],
+                    CPPPATH=[GetCurrentDir()], CPPDEFINES=["CJSON_NESTING_LIMIT=32"])
+Return("group")
