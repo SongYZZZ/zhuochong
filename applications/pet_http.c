@@ -5,7 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { LIMIT = 2u * 1024u * 1024u };
+/* PCM can be several megabytes even when the text fits in the chat buffer. */
+enum { LIMIT = 5u * 1024u * 1024u };
 
 typedef struct {
     uint8_t bytes[1024];

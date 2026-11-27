@@ -10,17 +10,20 @@
 #include <string.h>
 
 #include "pet_voice.h"
+#include "pet_voice_buffers.h"
 #include "pet_cloud.h"
 #include "pet_record.h"
 #include "pet_tls.h"
 #include "pet_voice_store.h"
+#include "pet_voice_trim.h"
 #include "pet_volume.h"
 #include "nailong.h"
 
 enum {
-    PORT = 37420, MIC_BYTES = 8192, SPEAKER_BYTES = 18432, FRAME_BYTES = 960, AUDIO_FRAMES = 320,
-    PREFILL = 3840, DIRECT_PREFILL = 15360, DIRECT_REFILL = 11520,
-    RECORD_LIMIT_MS = 7900, REPLY_TIMEOUT_MS = 18000
+    PORT = 37420, MIC_BYTES = 8192, SPEAKER_BYTES = PET_VOICE_PCM_BYTES, FRAME_BYTES = 960,
+    AUDIO_FRAMES = PET_VOICE_FRAME_SAMPLES,
+    PREFILL = 3840, DIRECT_PREFILL = 21760, DIRECT_REFILL = 23040,
+    RECORD_LIMIT_MS = PET_VOICE_RECORD_LIMIT_MS, REPLY_TIMEOUT_MS = 18000
 };
 
 typedef struct {
@@ -31,9 +34,8 @@ typedef struct {
 static VoiceConfig configuration;
 static volatile uint32_t config_version;
 static struct rt_ringbuffer microphone, speaker;
-/* Not DMA targets. The audio thread copies between here and the I2S buffers. */
-/* Only one stream runs at a time. Reuse the microphone RAM for playback. */
-static uint8_t audio_memory[SPEAKER_BYTES] __attribute__((section(".voice_buffers"), aligned(4)));
+/* CPU-only scratch. Recording and playback exchange data with separate I2S DMA buffers. */
+PetVoiceBuffers pet_voice_buffers __attribute__((section(".voice_buffers"), aligned(8)));
 static int16_t mono[AUDIO_FRAMES];
 static volatile uint8_t state;
 static volatile bool stopped, cancelled, overrun;
@@ -50,9 +52,10 @@ static rt_tick_t stopped_at, reply_started;
 static uint32_t direct_rounds, active_direct_version;
 static struct rt_thread voice_worker, record_worker;
 static struct rt_semaphore record_start, record_done;
-static unsigned record_length;
+static PetVoiceSlice recording;
+static unsigned recorded_bytes;
 static uint8_t voice_stack[9216] __attribute__((section(".voice_buffers"), aligned(8)));
-static uint8_t record_stack[2304] __attribute__((aligned(8)));
+static uint8_t record_stack[2816] __attribute__((aligned(8)));
 
 extern int wifi_spi_device_init(void);
 
@@ -236,6 +239,13 @@ static void begin_playback(void)
     reply_started = stopped_at;
 }
 
+static void start_playback(void)
+{
+    state = PET_VOICE_SPEAKING;
+    rt_kprintf("[voice] first playback after %lu ms\n",
+               (unsigned long)((rt_tick_get() - reply_started) * 1000 / RT_TICK_PER_SECOND));
+}
+
 static bool queue_playback(const uint8_t *frame, unsigned length)
 {
     rt_tick_t start = rt_tick_get();
@@ -244,21 +254,26 @@ static bool queue_playback(const uint8_t *frame, unsigned length)
         if (cancelled || rt_tick_get() - start >= rt_tick_from_millisecond(3500)) return false;
         rt_thread_mdelay(5);
     }
-    ring_put(&speaker, frame, length);
+    if (cancelled || ring_put(&speaker, frame, length) != length) return false;
     unsigned prefill = direct_mode ? DIRECT_PREFILL : PREFILL;
-    if (state == PET_VOICE_THINKING && buffered(&speaker) >= prefill)
-    {
-        state = PET_VOICE_SPEAKING;
-        rt_kprintf("[voice] first playback after %lu ms\n",
-                   (unsigned long)((rt_tick_get() - reply_started) * 1000 / RT_TICK_PER_SECOND));
-    }
+    if (state == PET_VOICE_THINKING && buffered(&speaker) >= prefill) start_playback();
     return true;
 }
 
+static bool reset_unplayed_audio(void)
+{
+    if (state != PET_VOICE_THINKING || cancelled) return false;
+    begin_playback();
+    return true;
+}
+
+static const PetCloudPlayback cloud_playback = {queue_playback, reset_unplayed_audio};
+
 static bool finish_playback(void)
 {
+    if (cancelled) return false;
     end_of_reply = true;
-    if (state == PET_VOICE_THINKING) state = PET_VOICE_SPEAKING;
+    if (state == PET_VOICE_THINKING) start_playback();
     rt_tick_t start = rt_tick_get();
     while (buffered(&speaker))
     {
@@ -358,14 +373,15 @@ static bool direct_interrupted(void)
     return cancelled || active_direct_version != config_version || !rt_wlan_is_ready();
 }
 
-static unsigned record_to_flash(void)
+static PetVoiceSlice record_to_flash(void)
 {
-    uint8_t frame[FRAME_BYTES];
+    int16_t frame[AUDIO_FRAMES];
+    PetVoiceTrim trim = {0};
+    const PetVoiceSlice empty = {0, 0};
     rt_tick_t start = rt_tick_get();
-    unsigned length = 0;
     for (;;)
     {
-        if (direct_interrupted() || overrun) return 0;
+        if (direct_interrupted() || overrun) return empty;
         if (!stopped && rt_tick_get() - start >= rt_tick_from_millisecond(RECORD_LIMIT_MS))
         {
             stopped_at = rt_tick_get();
@@ -374,10 +390,15 @@ static unsigned record_to_flash(void)
         unsigned count = ring_get(&microphone, frame, sizeof(frame));
         if (count)
         {
-            if (!pet_voice_spool_write(frame, count)) return 0;
-            length += count;
+            if (count != sizeof(frame)) return empty;
+            pet_voice_trim_add(&trim, frame);
+            if (!pet_voice_spool_write((uint8_t *)frame, count)) return empty;
         }
-        else if (stopped) return length;
+        else if (stopped)
+        {
+            recorded_bytes = trim.count * PET_VOICE_FRAME_BYTES;
+            return pet_voice_trim_slice(&trim);
+        }
         else rt_thread_mdelay(5);
     }
 }
@@ -388,21 +409,29 @@ static void record_thread(void *parameter)
     for (;;)
     {
         rt_sem_take(&record_start, RT_WAITING_FOREVER);
-        record_length = record_to_flash();
+        recording = record_to_flash();
         state = PET_VOICE_THINKING;
         rt_sem_release(&record_done);
     }
 }
 
-static unsigned record_direct(void)
+static bool recording_finished(void)
 {
-    if (!pet_voice_spool_begin()) return 0;
+    return stopped || overrun || direct_interrupted();
+}
+
+static PetVoiceSlice record_direct(const char *key)
+{
+    const PetVoiceSlice empty = {0, 0};
+    recorded_bytes = 0;
+    if (!pet_voice_spool_begin()) return empty;
     rt_ringbuffer_reset(&microphone);
     state = PET_VOICE_RECORDING;
     rt_sem_release(&record_start);
-    pet_cloud_warm(direct_interrupted);
+    if (pet_cloud_warm(direct_interrupted))
+        pet_cloud_prepare_speech(key, recording_finished, direct_interrupted);
     rt_sem_take(&record_done, RT_WAITING_FOREVER);
-    return record_length;
+    return recording;
 }
 
 static void check_cloud(const VoiceConfig *config)
@@ -442,7 +471,8 @@ static void direct_loop(const VoiceConfig *config, uint32_t version)
             rt_thread_mdelay(20);
             continue;
         }
-        unsigned length = record_direct();
+        PetVoiceSlice slice = record_direct(config->settings.api_key);
+        unsigned length = slice.length;
         bool played = false;
         if (length >= 5120 && !direct_interrupted())
         {
@@ -453,16 +483,19 @@ static void direct_loop(const VoiceConfig *config, uint32_t version)
                 (uint32_t)request[8] << 8 | request[9],
                 request[1] & 0x10 ? PET_NAILONG : PET_ORIGINAL,
             };
-            rt_kprintf("[direct] recorded %u bytes, drops=%u\n", length, overrun);
+            rt_kprintf("[direct] recorded %u bytes, sending %u, trimmed head=%u ms tail=%u ms\n",
+                       recorded_bytes, length, slice.offset / 32,
+                       (recorded_bytes - slice.offset - length) / 32);
             state = PET_VOICE_THINKING;
             begin_playback();
-            if (pet_cloud_reply(config->settings.api_key, length, &sensors,
-                                direct_interrupted, queue_playback))
+            if (pet_cloud_reply(config->settings.api_key, slice.offset, length, &sensors,
+                                direct_interrupted, &cloud_playback))
             {
                 uploaded_bytes += length;
                 played = finish_playback();
             }
         }
+        pet_cloud_discard_speech();
         pet_voice_spool_end();
         if (played)
         {
@@ -490,8 +523,8 @@ static void direct_loop(const VoiceConfig *config, uint32_t version)
 static void pet_voice_thread(void *parameter)
 {
     (void)parameter;
-    rt_ringbuffer_init(&microphone, audio_memory, MIC_BYTES);
-    rt_ringbuffer_init(&speaker, audio_memory, SPEAKER_BYTES);
+    rt_ringbuffer_init(&microphone, pet_voice_buffers.pcm, MIC_BYTES);
+    rt_ringbuffer_init(&speaker, pet_voice_buffers.pcm, SPEAKER_BYTES);
     if (pet_voice_store_open(&configuration.settings)) config_version = 1;
     bool initialized = false;
     for (;;)

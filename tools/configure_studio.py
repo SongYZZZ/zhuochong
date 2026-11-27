@@ -14,11 +14,15 @@ hal = "libraries/STM32F4xx_HAL/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_"
 active = {
     "libraries/HAL_Drivers/drv_spi.c",
     "libraries/HAL_Drivers/drv_soft_i2c.c",
+    "libraries/HAL_Drivers/drv_sdio.c",
+    "libraries/STM32F4xx_HAL/STM32F4xx_HAL_Driver/Src/stm32f4xx_ll_sdmmc.c",
+    "rt-thread/components/dfs",
+    "rt-thread/components/drivers/sdio",
     "rt-thread/components/drivers/spi",
     "rt-thread/components/drivers/wlan",
     "rt-thread/components/net",
     *(hal + name + ".c" for name in ("spi", "qspi", "i2c", "i2c_ex", "rtc",
-                                    "rtc_ex", "i2s", "i2s_ex", "sai", "sai_ex")),
+                                    "rtc_ex", "i2s", "i2s_ex", "sai", "sai_ex", "sd")),
 }
 for entry in tree.findall(".//sourceEntries/entry"):
     excludes = [p.lstrip("/") for p in entry.get("excluding", "").split("|") if p]

@@ -6,6 +6,7 @@ cwd = GetCurrentDir()
 src = Glob('*.c')
 CPPPATH = [cwd]
 
-group = DefineGroup('Filesystem', src, depend = ['RT_USING_DFS', 'RT_USING_DFS_ELMFAT'], CPPPATH = CPPPATH)
+size_flags = {'LOCAL_CFLAGS': ' -Os'} if rtconfig.PLATFORM == 'gcc' else {}
+group = DefineGroup('Filesystem', src, depend = ['RT_USING_DFS', 'RT_USING_DFS_ELMFAT'], CPPPATH = CPPPATH, **size_flags)
 
 Return('group')

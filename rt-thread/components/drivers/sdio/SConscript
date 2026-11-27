@@ -13,6 +13,7 @@ mmc.c
 # The set of source files associated with this SConscript file.
 path = [cwd + '/../include']
 
-group = DefineGroup('DeviceDrivers', src, depend = ['RT_USING_SDIO'], CPPPATH = path)
+size_flags = {'LOCAL_CFLAGS': ' -Os'} if rtconfig.PLATFORM == 'gcc' else {}
+group = DefineGroup('SDIO', src, depend = ['RT_USING_SDIO'], CPPPATH = path, **size_flags)
 
 Return('group')

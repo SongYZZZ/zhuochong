@@ -643,6 +643,12 @@ menu "On-chip Peripheral Drivers"
         select RT_USING_DFS
         default n
 
+    config SDIO_BUFF_SIZE
+        int "SDIO DMA buffer size in bytes"
+        range 512 4096
+        depends on BSP_USING_SDIO
+        default 4096
+
     config SDIO_MAX_FREQ
         int "sdio max freq"
         range 0 24000000

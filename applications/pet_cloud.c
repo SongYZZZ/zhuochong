@@ -1,7 +1,9 @@
 #include "pet_cloud.h"
 #include "pet_http.h"
 #include "pet_tls.h"
+#include "pet_tts_ws.h"
 #include "pet_voice_store.h"
+#include "pet_voice_buffers.h"
 #include "nailong.h"
 
 #include <cJSON.h>
@@ -10,21 +12,25 @@
 #include <string.h>
 #include <time.h>
 
-enum { JSON_BYTES = 4096, AUDIO_BLOCK = 640, ARENA_BYTES = 4864, HISTORY = 2 };
+enum {
+    HISTORY = 2, AUDIO_BLOCK = 640, MAX_AUDIO = 100 * 48000,
+    SPEECH_TIMEOUT_MS = 10000
+};
 
+/* The answer and history stay live during playback. */
 typedef struct {
     char question[256], answer[352];
 } ChatTurn;
 
 typedef struct {
-    char json[JSON_BYTES];
     char question[680], answer[900];
     ChatTurn recent[HISTORY];
-    uint8_t arena[ARENA_BYTES];
     unsigned body_length, used;
 } CloudMemory;
 
 static CloudMemory cloud __attribute__((section(".voice_buffers"), aligned(8)));
+static uint8_t *json_arena;
+static size_t json_capacity;
 static bool connection_open;
 static rt_tick_t last_response;
 static unsigned conversation_character = PET_CHARACTER_COUNT;
@@ -32,19 +38,19 @@ static unsigned conversation_character = PET_CHARACTER_COUNT;
 static void *json_alloc(size_t size)
 {
     size_t aligned = (cloud.used + 7u) & ~7u;
-    if (aligned > sizeof(cloud.arena) || size > sizeof(cloud.arena) - aligned) return NULL;
+    if (aligned > json_capacity || size > json_capacity - aligned) return NULL;
     cloud.used = (unsigned)(aligned + size);
-    return cloud.arena + aligned;
+    return json_arena + aligned;
 }
 
 static void json_free(void *pointer) { (void)pointer; }
 
 static bool append(const char *str, size_t length)
 {
-    if (length >= sizeof(cloud.json) - cloud.body_length) return false;
-    memcpy(cloud.json + cloud.body_length, str, length);
+    if (length >= sizeof(pet_voice_buffers.preparing.json) - cloud.body_length) return false;
+    memcpy(pet_voice_buffers.preparing.json + cloud.body_length, str, length);
     cloud.body_length += length;
-    cloud.json[cloud.body_length] = 0;
+    pet_voice_buffers.preparing.json[cloud.body_length] = 0;
     return true;
 }
 
@@ -117,9 +123,22 @@ static bool connect(bool (*interrupted)(void))
     return connection_open;
 }
 
+static void use_full_records(void)
+{
+    pet_cloud_disconnect();
+    pet_tls_use_full_records();
+    rt_kprintf("[direct] falling back to full TLS records\n");
+}
+
 bool pet_cloud_warm(bool (*interrupted)(void))
 {
-    if (connect(interrupted) && pet_tls_flush())
+    bool ok = connect(interrupted) && pet_tls_flush();
+    if (!ok && !interrupted() && pet_tls_record_limit_error())
+    {
+        use_full_records();
+        ok = connect(interrupted) && pet_tls_flush();
+    }
+    if (ok)
     {
         last_response = rt_tick_get();
         return true;
@@ -144,13 +163,13 @@ static bool read_headers(const char *stage)
 static bool read_json(void)
 {
     unsigned length = 0;
-    while (length < sizeof(cloud.json) - 1)
+    while (length < sizeof(pet_voice_buffers.preparing.json) - 1)
     {
-        int n = pet_http_read(cloud.json + length, sizeof(cloud.json) - 1 - length);
+        int n = pet_http_read(pet_voice_buffers.preparing.json + length, sizeof(pet_voice_buffers.preparing.json) - 1 - length);
         if (n < 0) return false;
         if (!n)
         {
-            cloud.json[length] = 0;
+            pet_voice_buffers.preparing.json[length] = 0;
             if (!pet_http_keepalive()) pet_cloud_disconnect();
             return true;
         }
@@ -159,7 +178,7 @@ static bool read_json(void)
     return false;
 }
 
-bool pet_cloud_ready(const char *key, bool (*interrupted)(void))
+static bool check_models(const char *key, bool (*interrupted)(void))
 {
     bool ok = connect(interrupted) &&
               pet_http_request("GET", "/v1/models", key, "application/json", 0) &&
@@ -177,23 +196,40 @@ bool pet_cloud_ready(const char *key, bool (*interrupted)(void))
     return ok;
 }
 
-static cJSON *parse_json(const char *text)
+bool pet_cloud_ready(const char *key, bool (*interrupted)(void))
+{
+    if (check_models(key, interrupted)) return true;
+    if (interrupted() || !pet_tls_record_limit_error()) return false;
+    use_full_records();
+    return check_models(key, interrupted);
+}
+
+static cJSON *parse_json_in(const char *text, uint8_t *arena, size_t capacity)
 {
     cJSON_Hooks hooks = {json_alloc, json_free};
     cloud.used = 0;
+    json_arena = arena;
+    json_capacity = capacity;
     cJSON_InitHooks(&hooks);
     return cJSON_ParseWithLengthOpts(text, strlen(text) + 1, NULL, 1);
+}
+
+static cJSON *parse_json(const char *text)
+{
+    return parse_json_in(text, pet_voice_buffers.preparing.arena, PET_VOICE_PARSE_BYTES);
 }
 
 static void release_json(cJSON *root)
 {
     cJSON_Delete(root);
     cJSON_InitHooks(NULL);
+    json_arena = NULL;
+    json_capacity = 0;
 }
 
 static bool extract_transcript(char *out, size_t capacity)
 {
-    cJSON *root = parse_json(cloud.json);
+    cJSON *root = parse_json(pet_voice_buffers.preparing.json);
     const cJSON *value = cJSON_GetObjectItemCaseSensitive(root, "text");
     out[0] = 0;
     if (cJSON_IsString(value)) copy_trimmed(out, capacity, value->valuestring);
@@ -206,7 +242,8 @@ static void le32(uint8_t *p, unsigned value)
     for (unsigned i = 0; i < 4; ++i) p[i] = (uint8_t)(value >> (i * 8));
 }
 
-static bool transcribe(const char *key, unsigned length, bool (*interrupted)(void))
+static bool transcribe(const char *key, unsigned recording_offset, unsigned length,
+                       bool (*interrupted)(void))
 {
     static const char type[] = "multipart/form-data; boundary=SparkLifeAudioF407";
     static const char part[] = "--SparkLifeAudioF407\r\nContent-Disposition: form-data; "
@@ -227,11 +264,10 @@ static bool transcribe(const char *key, unsigned length, bool (*interrupted)(voi
     for (unsigned offset = 0; offset < length; )
     {
         unsigned count = length - offset < sizeof(audio) ? length - offset : sizeof(audio);
-        if (interrupted() || !pet_voice_spool_read(audio, offset, count) ||
+        if (interrupted() || !pet_voice_spool_read(audio, recording_offset + offset, count) ||
             !pet_tls_write(audio, count)) return false;
         offset += count;
     }
-    pet_voice_spool_end();
     if (!pet_tls_write(end, sizeof(end) - 1) || !pet_tls_flush()) return false;
     rt_kprintf("[direct] uploaded %u bytes, request=%lu ms, transfer=%lu ms\n", length,
                (unsigned long)((transfer - begin) * 1000 / RT_TICK_PER_SECOND),
@@ -272,7 +308,8 @@ static bool chat_body(const PetCloudSensors *s, bool history)
                  (unsigned long)(s->light % 10));
     snprintf(info, sizeof(info),
              "你是星火桌宠%s，一个通用中文语音助手。直接回答用户当前的问题。"
-             "用自然、适合口头朗读的语言，复杂问题可以讲清步骤。"
+             "用自然口语先说结论。日常问题默认一到两句话，约四十到六十个汉字，只补最必要的理由。"
+             "复杂问题或用户明确希望详细讲时，讲清必要的步骤和细节。"
              "参考信息只在相关时使用。当前设备时间是%s。"
              "设备周围实测为%s，%s。实测只代表设备所在位置。"
              "需要查证近期的外部事实时可以联网。",
@@ -293,11 +330,135 @@ static bool chat_body(const PetCloudSensors *s, bool history)
     return literal(",") && add_message("user", cloud.question) && literal("]}");
 }
 
-static bool post_json(const char *path, const char *key, const char *stage, bool (*interrupted)(void))
+static bool send_json(const char *path, const char *key, bool (*interrupted)(void))
 {
     return connect(interrupted) &&
            pet_http_request("POST", path, key, "application/json", cloud.body_length) &&
-           pet_tls_write(cloud.json, cloud.body_length) && read_headers(stage);
+           pet_tls_write(pet_voice_buffers.preparing.json, cloud.body_length) && pet_tls_flush();
+}
+
+static unsigned milliseconds_since(rt_tick_t start)
+{
+    return (rt_tick_get() - start) * 1000 / RT_TICK_PER_SECOND;
+}
+
+typedef struct {
+    unsigned samples, length, incoming;
+    int low;
+    int16_t group[3];
+    uint8_t bytes[AUDIO_BLOCK];
+} Resampler;
+
+static bool put_sample(Resampler *r, int sample, bool (*play)(const uint8_t *, unsigned))
+{
+    r->bytes[r->length++] = (uint8_t)sample;
+    r->bytes[r->length++] = (uint8_t)((uint16_t)sample >> 8);
+    if (r->length < sizeof(r->bytes)) return true;
+    r->length = 0;
+    return play(r->bytes, sizeof(r->bytes));
+}
+
+static bool resample_pcm(Resampler *r, const uint8_t *input, unsigned count,
+                         bool (*play)(const uint8_t *, unsigned))
+{
+    r->incoming += count;
+    if (r->incoming > MAX_AUDIO) return false;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        if (r->low < 0) { r->low = input[i]; continue; }
+        r->group[r->samples++] = (int16_t)(r->low | (unsigned)input[i] << 8);
+        r->low = -1;
+        if (r->samples != 3) continue;
+        int a = r->group[0], b = r->group[1], c = r->group[2];
+        if (!put_sample(r, (2 * a + b) / 3, play) ||
+            !put_sample(r, (b + 2 * c) / 3, play)) return false;
+        r->samples = 0;
+    }
+    return true;
+}
+
+static bool finish_pcm(Resampler *r, bool (*play)(const uint8_t *, unsigned))
+{
+    if (r->low >= 0 || !r->incoming) return false;
+    if (r->samples)
+    {
+        int sample = r->group[0];
+        if (r->samples == 2) sample = (2 * sample + r->group[1]) / 3;
+        if (!put_sample(r, sample, play)) return false;
+        if (r->samples == 2 && !put_sample(r, r->group[1], play)) return false;
+    }
+    return !r->length || play(r->bytes, r->length);
+}
+
+static PetTtsWs speech_ws __attribute__((section(".voice_buffers"), aligned(8)));
+static bool speech_prepared;
+static rt_tick_t speech_prepared_at;
+
+void pet_cloud_discard_speech(void)
+{
+    if (!speech_prepared) return;
+    pet_tts_ws_close(&speech_ws);
+    speech_prepared = false;
+}
+
+void pet_cloud_prepare_speech(const char *key, bool (*record_finished)(void),
+                              bool (*interrupted)(void))
+{
+    pet_cloud_discard_speech();
+    if (record_finished() || !pet_tts_ws_open(&speech_ws, key, record_finished)) return;
+    pet_tls_link_set_cancel(speech_ws.link, interrupted);
+    speech_prepared_at = rt_tick_get();
+    speech_prepared = true;
+}
+
+static bool speech_event(const char *message, bool *finished)
+{
+    /* The chat parser's arena now belongs to the speaker ring. */
+    union { uint64_t alignment; uint8_t bytes[768]; } arena;
+    cJSON *event = parse_json_in(message, arena.bytes, sizeof(arena.bytes));
+    const cJSON *kind = cJSON_GetObjectItemCaseSensitive(event, "event");
+    const cJSON *code = cJSON_GetObjectItemCaseSensitive(event, "code");
+    *finished = cJSON_IsString(kind) && strcmp(kind->valuestring, "finish") == 0;
+    bool ok = event && (!*finished ||
+                       (cJSON_IsString(code) && strcmp(code->valuestring, "success") == 0));
+    release_json(event);
+    return ok;
+}
+
+static bool stream_websocket(bool (*interrupted)(void), bool (*play)(const uint8_t *, unsigned),
+                             rt_tick_t start)
+{
+    if (!pet_tts_ws_text(&speech_ws, cloud.answer, strlen(cloud.answer)) ||
+        !pet_tts_ws_finish(&speech_ws)) return false;
+
+    Resampler pcm = {.low = -1};
+    uint8_t bytes[768];
+    rt_tick_t progress = rt_tick_get();
+    while (!interrupted())
+    {
+        int count = pet_tts_ws_read(&speech_ws, bytes, sizeof(bytes));
+        if (count == 0)
+        {
+            if (milliseconds_since(progress) >= SPEECH_TIMEOUT_MS) return false;
+            rt_thread_mdelay(5);
+            continue;
+        }
+        if (count == PET_TTS_WS_EVENT)
+        {
+            bool finished;
+            if (!speech_event(speech_ws.event, &finished)) return false;
+            if (finished) return finish_pcm(&pcm, play);
+        }
+        else
+        {
+            if (count < 0) return false;
+            if (!pcm.incoming)
+                rt_kprintf("[direct] first streamed PCM after %u ms\n", milliseconds_since(start));
+            if (!resample_pcm(&pcm, bytes, (unsigned)count, play)) return false;
+        }
+        progress = rt_tick_get();
+    }
+    return false;
 }
 
 typedef struct {
@@ -352,17 +513,17 @@ static bool chat_event(const char *line, ChatAnswer *answer)
     return ok;
 }
 
-static bool read_chat(bool (*interrupted)(void))
+static bool read_chat(bool (*interrupted)(void), rt_tick_t start)
 {
     ChatAnswer answer = {0};
     cloud.answer[0] = 0;
     unsigned length = 0;
-    bool oversized = false;
+    bool oversized = false, first_text = false;
     char block[512];
-    rt_tick_t start = rt_tick_get();
+    rt_tick_t begin = rt_tick_get();
     for (;;)
     {
-        if (interrupted() || rt_tick_get() - start >= rt_tick_from_millisecond(40000)) return false;
+        if (interrupted() || rt_tick_get() - begin >= rt_tick_from_millisecond(40000)) return false;
         int n = pet_http_read(block, sizeof(block));
         if (n < 0) return false;
         if (n == 0) break;
@@ -372,15 +533,20 @@ static bool read_chat(bool (*interrupted)(void))
             {
                 if (!oversized && length)
                 {
-                    if (cloud.json[length - 1] == '\r') --length;
-                    cloud.json[length] = 0;
-                    if (!chat_event(cloud.json, &answer)) return false;
+                    if (pet_voice_buffers.preparing.json[length - 1] == '\r') --length;
+                    pet_voice_buffers.preparing.json[length] = 0;
+                    if (!chat_event(pet_voice_buffers.preparing.json, &answer)) return false;
                 }
                 oversized = false;
                 length = 0;
             }
-            else if (length < sizeof(cloud.json) - 1) cloud.json[length++] = block[i];
+            else if (length < sizeof(pet_voice_buffers.preparing.json) - 1) pet_voice_buffers.preparing.json[length++] = block[i];
             else oversized = true;
+        }
+        if (!first_text && answer.length)
+        {
+            rt_kprintf("[direct] first chat text after %u ms\n", milliseconds_since(start));
+            first_text = true;
         }
     }
     if (!pet_http_keepalive()) pet_cloud_disconnect();
@@ -396,81 +562,78 @@ static bool read_chat(bool (*interrupted)(void))
     return true;
 }
 
-static bool ask(const char *key, const PetCloudSensors *sensors, bool history, bool (*interrupted)(void))
+static bool ask(const char *key, const PetCloudSensors *sensors, bool history,
+                bool (*interrupted)(void), rt_tick_t start)
 {
-    return chat_body(sensors, history) && post_json("/chat/completions", key, "chat", interrupted) &&
-           read_chat(interrupted);
+    return chat_body(sensors, history) && send_json("/chat/completions", key, interrupted) &&
+           read_headers("chat") && read_chat(interrupted, start);
 }
 
 bool pet_cloud_check(const char *key, const char *question, const PetCloudSensors *sensors,
                      bool (*interrupted)(void))
 {
     copy_trimmed(cloud.question, sizeof(cloud.question), question);
-    bool ok = ask(key, sensors, false, interrupted);
+    bool ok = ask(key, sensors, false, interrupted, rt_tick_get());
     if (ok) rt_kprintf("[direct] check answer: %s\n", cloud.answer);
     pet_cloud_disconnect();
     return ok;
 }
 
-typedef struct {
-    unsigned samples, length;
-    int16_t group[3];
-    uint8_t bytes[AUDIO_BLOCK];
-} Resampler;
-
-static bool put_sample(Resampler *r, int sample, bool (*play)(const uint8_t *, unsigned))
+static bool request_speech(const char *key, const char *text, bool (*interrupted)(void))
 {
-    r->bytes[r->length++] = (uint8_t)sample;
-    r->bytes[r->length++] = (uint8_t)((uint16_t)sample >> 8);
-    if (r->length < sizeof(r->bytes)) return true;
-    r->length = 0;
-    return play(r->bytes, sizeof(r->bytes));
+    cloud.body_length = 0;
+    return literal("{\"voice_id\":\"stella\",\"format\":\"pcm\",\"text\":") &&
+           json_string(text) && literal("}") && send_json("/v1/tools/tts", key, interrupted);
 }
 
 static bool stream_speech(bool (*interrupted)(void), bool (*play)(const uint8_t *, unsigned))
 {
     if (!pet_http_audio()) return false;
-    Resampler resample = {0};
+    Resampler resample = {.low = -1};
     uint8_t input[768];
-    int low = -1;
-    unsigned incoming = 0;
     while (!interrupted())
     {
         int n = pet_http_read(input, sizeof(input));
         if (n < 0) return false;
-        if (!n) break;
-        incoming += n;
-        if (incoming > 40u * 48000u) return false;
-        for (int i = 0; i < n; ++i)
-        {
-            if (low < 0) { low = input[i]; continue; }
-            resample.group[resample.samples++] = (int16_t)(low | (unsigned)input[i] << 8);
-            low = -1;
-            if (resample.samples != 3) continue;
-            int a = resample.group[0], b = resample.group[1], c = resample.group[2];
-            if (!put_sample(&resample, (2 * a + b) / 3, play) ||
-                !put_sample(&resample, (b + 2 * c) / 3, play)) return false;
-            resample.samples = 0;
-        }
+        if (!n) return finish_pcm(&resample, play);
+        if (!resample_pcm(&resample, input, (unsigned)n, play)) return false;
     }
-    if (interrupted() || low >= 0 || !incoming) return false;
-    if (resample.samples)
-    {
-        int sample = resample.group[0];
-        if (resample.samples == 2) sample = (2 * sample + resample.group[1]) / 3;
-        if (!put_sample(&resample, sample, play)) return false;
-        if (resample.samples == 2 && !put_sample(&resample, resample.group[1], play)) return false;
-    }
-    return !resample.length || play(resample.bytes, resample.length);
+    return false;
 }
 
-static unsigned milliseconds_since(rt_tick_t start)
+static bool whole_speech(const char *key, bool (*interrupted)(void),
+                         const PetCloudPlayback *playback)
 {
-    return (rt_tick_get() - start) * 1000 / RT_TICK_PER_SECOND;
+    if (request_speech(key, cloud.answer, interrupted) && read_headers("TTS") &&
+        stream_speech(interrupted, playback->write)) return true;
+    if (interrupted() || !pet_tls_record_limit_error()) return false;
+    use_full_records();
+    return playback->reset() && request_speech(key, cloud.answer, interrupted) &&
+           read_headers("TTS") && stream_speech(interrupted, playback->write);
 }
 
-bool pet_cloud_reply(const char *key, unsigned recording_bytes, const PetCloudSensors *sensors,
-                     bool (*interrupted)(void), bool (*play)(const uint8_t *, unsigned))
+static bool speak_reply(const char *key, bool (*interrupted)(void),
+                        const PetCloudPlayback *playback, rt_tick_t start)
+{
+    if (speech_prepared && milliseconds_since(speech_prepared_at) >= 45000)
+        pet_cloud_discard_speech();
+    if (speech_prepared)
+    {
+        rt_kprintf("[direct] using one prepared speech stream\n");
+        bool ok = stream_websocket(interrupted, playback->write, start);
+        if (!ok && !interrupted())
+            rt_kprintf("[direct] speech transport failed, tls=%d\n", pet_tls_link_error(speech_ws.link));
+        pet_cloud_discard_speech();
+        if (ok) return true;
+        if (interrupted() || !playback->reset()) return false;
+    }
+    rt_kprintf("[direct] using one HTTP speech stream\n");
+    return whole_speech(key, interrupted, playback);
+}
+
+bool pet_cloud_reply(const char *key, unsigned recording_offset, unsigned recording_bytes,
+                     const PetCloudSensors *sensors, bool (*interrupted)(void),
+                     const PetCloudPlayback *playback)
 {
     const char *step = "ASR";
     rt_tick_t start = rt_tick_get();
@@ -479,25 +642,37 @@ bool pet_cloud_reply(const char *key, unsigned recording_bytes, const PetCloudSe
         pet_cloud_reset_history();
         conversation_character = sensors->character;
     }
-    if (!transcribe(key, recording_bytes, interrupted)) goto failed;
+    if (!transcribe(key, recording_offset, recording_bytes, interrupted))
+    {
+        if (interrupted() || !pet_tls_record_limit_error()) goto failed;
+        pet_cloud_discard_speech();
+        use_full_records();
+        if (!transcribe(key, recording_offset, recording_bytes, interrupted)) goto failed;
+    }
+    pet_voice_spool_end();
     rt_kprintf("[direct] ASR OK after %u ms\n", milliseconds_since(start));
     step = "chat";
-    if (!ask(key, sensors, true, interrupted)) goto failed;
+    if (!ask(key, sensors, true, interrupted, start))
+    {
+        if (interrupted() || !pet_tls_record_limit_error()) goto failed;
+        pet_cloud_discard_speech();
+        use_full_records();
+        if (!playback->reset() || !ask(key, sensors, true, interrupted, start)) goto failed;
+    }
     rt_kprintf("[direct] chat OK after %u ms\n", milliseconds_since(start));
+
     step = "TTS";
-    cloud.body_length = 0;
-    if (!literal("{\"voice_id\":\"stella\",\"format\":\"pcm\",\"text\":") ||
-        !json_string(cloud.answer) || !literal("}") ||
-        !post_json("/v1/tools/tts", key, step, interrupted) || !stream_speech(interrupted, play))
-        goto failed;
+    if (!speak_reply(key, interrupted, playback, start)) goto failed;
     cloud.recent[0] = cloud.recent[1];
     copy_trimmed(cloud.recent[1].question, sizeof(cloud.recent[1].question), cloud.question);
     copy_trimmed(cloud.recent[1].answer, sizeof(cloud.recent[1].answer), cloud.answer);
-    if (pet_http_keepalive()) last_response = rt_tick_get();
+    if (connection_open && pet_http_keepalive()) last_response = rt_tick_get();
     else pet_cloud_disconnect();
+    rt_kprintf("[direct] synthesis complete after %u ms\n", milliseconds_since(start));
     return true;
 
 failed:
+    pet_cloud_discard_speech();
     if (!interrupted()) rt_kprintf("[direct] %s failed after %u ms, tls=%d\n",
                                   step, milliseconds_since(start), pet_tls_error());
     pet_cloud_disconnect();

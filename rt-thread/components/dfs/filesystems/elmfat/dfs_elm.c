@@ -191,6 +191,7 @@ int dfs_elm_unmount(struct dfs_filesystem *fs)
     return RT_EOK;
 }
 
+#if !FF_FS_READONLY
 int dfs_elm_mkfs(rt_device_t dev_id)
 {
 #define FSM_STATUS_INIT            0
@@ -321,12 +322,20 @@ int dfs_elm_statfs(struct dfs_filesystem *fs, struct statfs *buf)
     return 0;
 }
 
+#endif /* !FF_FS_READONLY */
+
 int dfs_elm_open(struct dfs_fd *file)
 {
     FIL *fd;
     BYTE mode;
     FRESULT result;
     char *drivers_fn;
+
+#if FF_FS_READONLY
+    if ((file->flags & O_ACCMODE) != O_RDONLY ||
+        (file->flags & (O_CREAT | O_TRUNC | O_APPEND)))
+        return -EROFS;
+#endif
 
 #if (FF_VOLUMES > 1)
     int vol;
@@ -353,6 +362,7 @@ int dfs_elm_open(struct dfs_fd *file)
     {
         DIR *dir;
 
+#if !FF_FS_READONLY
         if (file->flags & O_CREAT)
         {
             result = f_mkdir(drivers_fn);
@@ -364,6 +374,8 @@ int dfs_elm_open(struct dfs_fd *file)
                 return elm_result_to_dfs(result);
             }
         }
+
+#endif
 
         /* open directory */
         dir = (DIR *)rt_malloc(sizeof(DIR));
@@ -392,6 +404,7 @@ int dfs_elm_open(struct dfs_fd *file)
     {
         mode = FA_READ;
 
+#if !FF_FS_READONLY
         if (file->flags & O_WRONLY)
             mode |= FA_WRITE;
         if ((file->flags & O_ACCMODE) & O_RDWR)
@@ -405,6 +418,8 @@ int dfs_elm_open(struct dfs_fd *file)
         /* Creates a new file. The function fails if the file is already existing. */
         if (file->flags & O_EXCL)
             mode |= FA_CREATE_NEW;
+
+#endif
 
         /* allocate a fd */
         fd = (FIL *)rt_malloc(sizeof(FIL));
@@ -476,6 +491,7 @@ int dfs_elm_close(struct dfs_fd *file)
     return elm_result_to_dfs(result);
 }
 
+#if !FF_FS_READONLY
 int dfs_elm_ioctl(struct dfs_fd *file, int cmd, void *args)
 {
     switch (cmd)
@@ -508,6 +524,8 @@ int dfs_elm_ioctl(struct dfs_fd *file, int cmd, void *args)
     return -ENOSYS;
 }
 
+#endif /* !FF_FS_READONLY */
+
 int dfs_elm_read(struct dfs_fd *file, void *buf, size_t len)
 {
     FIL *fd;
@@ -531,6 +549,7 @@ int dfs_elm_read(struct dfs_fd *file, void *buf, size_t len)
     return elm_result_to_dfs(result);
 }
 
+#if !FF_FS_READONLY
 int dfs_elm_write(struct dfs_fd *file, const void *buf, size_t len)
 {
     FIL *fd;
@@ -566,6 +585,8 @@ int dfs_elm_flush(struct dfs_fd *file)
     result = f_sync(fd);
     return elm_result_to_dfs(result);
 }
+
+#endif /* !FF_FS_READONLY */
 
 int dfs_elm_lseek(struct dfs_fd *file, rt_off_t offset)
 {
@@ -662,6 +683,7 @@ int dfs_elm_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t count)
     return index * sizeof(struct dirent);
 }
 
+#if !FF_FS_READONLY
 int dfs_elm_unlink(struct dfs_filesystem *fs, const char *path)
 {
     FRESULT result;
@@ -727,6 +749,8 @@ int dfs_elm_rename(struct dfs_filesystem *fs, const char *oldpath, const char *n
     return elm_result_to_dfs(result);
 }
 
+#endif /* !FF_FS_READONLY */
+
 int dfs_elm_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
 {
     FILINFO file_info;
@@ -767,7 +791,7 @@ int dfs_elm_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
             st->st_mode &= ~S_IFREG;
             st->st_mode |= S_IFDIR | S_IXUSR | S_IXGRP | S_IXOTH;
         }
-        if (file_info.fattrib & AM_RDO)
+        if (FF_FS_READONLY || (file_info.fattrib & AM_RDO))
             st->st_mode &= ~(S_IWUSR | S_IWGRP | S_IWOTH);
 
         st->st_size  = file_info.fsize;
@@ -806,6 +830,16 @@ int dfs_elm_stat(struct dfs_filesystem *fs, const char *path, struct stat *st)
 
     return elm_result_to_dfs(result);
 }
+
+#if FF_FS_READONLY
+#define dfs_elm_ioctl RT_NULL
+#define dfs_elm_write RT_NULL
+#define dfs_elm_flush RT_NULL
+#define dfs_elm_mkfs RT_NULL
+#define dfs_elm_statfs RT_NULL
+#define dfs_elm_unlink RT_NULL
+#define dfs_elm_rename RT_NULL
+#endif
 
 static const struct dfs_file_ops dfs_elm_fops =
 {
@@ -877,6 +911,7 @@ DRESULT disk_read(BYTE drv, BYTE *buff, DWORD sector, UINT count)
     return RES_ERROR;
 }
 
+#if !FF_FS_READONLY
 /* Write Sector(s) */
 DRESULT disk_write(BYTE drv, const BYTE *buff, DWORD sector, UINT count)
 {
@@ -891,6 +926,8 @@ DRESULT disk_write(BYTE drv, const BYTE *buff, DWORD sector, UINT count)
 
     return RES_ERROR;
 }
+
+#endif /* !FF_FS_READONLY */
 
 /* Miscellaneous Functions */
 DRESULT disk_ioctl(BYTE drv, BYTE ctrl, void *buff)

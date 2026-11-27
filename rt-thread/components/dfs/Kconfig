@@ -46,6 +46,14 @@ if RT_USING_DFS
 
     if RT_USING_DFS_ELMFAT
         menu "elm-chan's FatFs, Generic FAT Filesystem Module"
+        config RT_DFS_ELM_READONLY
+            bool "Build FAT support without write or format operations"
+            default n
+
+        config RT_DFS_ELM_TINY
+            bool "Share a sector buffer across open files"
+            default n
+
         config RT_DFS_ELM_CODE_PAGE
             int "OEM code page"
             default 437

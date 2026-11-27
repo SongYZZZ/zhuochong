@@ -11,6 +11,7 @@
 #include "pet_remote.h"
 #include "pet_store.h"
 #include "pet_voice.h"
+#include "pet_tf.h"
 #include "pet_volume.h"
 
 enum { QUEUE_CAP = 32, FEEDBACK_BIT = 1, SAVE_DIRTY = 1, SAVE_FORCE = 2 };
@@ -572,6 +573,7 @@ static void feedback_thread(void *parameter)
 static void storage_thread(void *parameter)
 {
     (void)parameter;
+    pet_tf_init();
     if (snapshot.store != PET_SAVE_READY) return;
     uint32_t saved_version = 0;
     for (;;)
@@ -836,8 +838,8 @@ int main(void)
         unsigned stack, priority;
     } threads[] = {
         {"sp-key", key_thread, 1536, 8}, {"sp-imu", pet_motion_thread, 2304, 10},
-        {"sp-core", engine_thread, 3072, 12}, {"sp-ui", gui_thread, 4096, 21},
-        {"sp-sfx", feedback_thread, 2304, 18}, {"sp-env", pet_env_thread, 2560, 20},
+        {"sp-core", engine_thread, 2048, 12}, {"sp-ui", gui_thread, 3072, 21},
+        {"sp-sfx", feedback_thread, 1792, 18}, {"sp-env", pet_env_thread, 2048, 20},
         {"sp-save", storage_thread, 2560, 25}, {"sp-mic", pet_audio_thread, 2048, 14}
     };
     for (unsigned i = 0; i < sizeof(threads) / sizeof(threads[0]); ++i)

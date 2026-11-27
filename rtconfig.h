@@ -309,6 +309,27 @@
 #define BSP_USING_SPI
 #define BSP_USING_SPI2
 
+/* The built-in TF socket uses SDIO rather than the voice module's SPI2 bus. */
+#define BSP_USING_SDIO
+#define RT_USING_SDIO
+#define SDIO_BUFF_SIZE 512
+#define RT_MMCSD_MAX_PARTITION 4
+#define RT_MMCSD_STACK_SIZE 1024
+#define RT_MMCSD_THREAD_PREORITY 22
+#define RT_SDIO_STACK_SIZE 512
+#define RT_SDIO_THREAD_PRIORITY 22
+#define RT_USING_DFS
+#define DFS_FILESYSTEMS_MAX 2
+#define DFS_FILESYSTEM_TYPES_MAX 2
+#define RT_USING_DFS_ELMFAT
+#define RT_DFS_ELM_CODE_PAGE 437
+#define RT_DFS_ELM_USE_LFN 0
+#define RT_DFS_ELM_DRIVES 1
+#define RT_DFS_ELM_MAX_SECTOR_SIZE 512
+#define RT_DFS_ELM_TINY
+#define RT_DFS_ELM_READONLY
+#define RT_DFS_ELM_REENTRANT
+
 /* SparkLife voice. Reuse the Lab 5 RW007 and lwIP station configuration. */
 #define RT_USING_SYSTEM_WORKQUEUE
 #define RT_SYSTEM_WORKQUEUE_STACKSIZE 2048

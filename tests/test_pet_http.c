@@ -60,6 +60,10 @@ int main(void)
 
     response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n");
     assert(!pet_http_response());
+    response("HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\n"
+             "Content-Length: 2640000\r\n\r\n");
+    assert(pet_http_response() && pet_http_audio());
+
     puts("PASS HTTP fragmented and chunked audio, truncated body, conflicting headers");
     return 0;
 }
